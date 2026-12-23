@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startTestServer, addUser } from './helpers.js';
 import { openDb, migrate } from '../server/db.js';
@@ -477,5 +480,156 @@ test('POST /api/leads/:id/notes enforces leadScope and inserts no note when unau
     assert.equal(noteCount(salesOwn), 1);
   } finally {
     await t.close();
+  }
+});
+
+test('migration 004 backfills NULL notes.content without overwriting existing content and runs once', async () => {
+  const projectRoot = fileURLToPath(new URL('..', import.meta.url));
+  const migrationsDir = join(projectRoot, 'server', 'migrations');
+  const preFixDir = mkdtempSync(join(tmpdir(), 'lead-desk-mig-'));
+  const db = openDb(':memory:');
+  try {
+    // Simulate a production database where only migrations 001-003 have been applied.
+    for (const file of ['001_init.sql', '002_notes.sql', '003_notes_content.sql']) {
+      copyFileSync(join(migrationsDir, file), join(preFixDir, file));
+    }
+    const initialRan = migrate(db, preFixDir);
+    assert.deepEqual(initialRan, ['001_init.sql', '002_notes.sql', '003_notes_content.sql']);
+
+    addUser(db, { id: 1, role: 'admin', team: 'sales' });
+    const leadId = Number(
+      db.prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)').run(
+        'Legacy Lead',
+        'legacy@mail.example',
+        'Hello',
+        'sales',
+      ).lastInsertRowid,
+    );
+    const legacyNoteId = Number(
+      db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(
+        leadId,
+        1,
+        'Legacy body text',
+      ).lastInsertRowid,
+    );
+    const existingNoteId = Number(
+      db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)').run(
+        leadId,
+        1,
+        'Old body text',
+        'Updated content text',
+      ).lastInsertRowid,
+    );
+
+    // Apply pending migrations from the real migrations directory.
+    const upgradeRan = migrate(db, migrationsDir);
+    assert.deepEqual(upgradeRan, ['004_backfill_notes_content.sql']);
+
+    const legacyRow = db.prepare('SELECT body, content FROM notes WHERE id = ?').get(legacyNoteId);
+    assert.equal(legacyRow.body, 'Legacy body text');
+    assert.equal(legacyRow.content, 'Legacy body text');
+
+    const existingRow = db.prepare('SELECT body, content FROM notes WHERE id = ?').get(existingNoteId);
+    assert.equal(existingRow.body, 'Old body text');
+    assert.equal(existingRow.content, 'Updated content text');
+
+    // Re-running migrate must be a no-op.
+    assert.deepEqual(migrate(db, migrationsDir), []);
+
+    // Verify GET /api/leads/:id returns both notes with the expected text.
+    const app = createApp({ db, mailer: createMailer(db, { delayMs: 5 }) });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/leads/${leadId}`, {
+        headers: { 'x-user-id': '1' },
+      });
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.deepEqual(
+        body.notes.map((n) => ({ id: n.id, text: n.text })),
+        [
+          { id: legacyNoteId, text: 'Legacy body text' },
+          { id: existingNoteId, text: 'Updated content text' },
+        ],
+      );
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    db.close();
+    rmSync(preFixDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/leads/:id falls back to notes.body when content is NULL and new API notes save both', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    const leadId = Number(
+      t.db.prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)').run(
+        'Note Lead',
+        'note@mail.example',
+        'Hello',
+        'sales',
+      ).lastInsertRowid,
+    );
+    const fallbackNoteId = Number(
+      t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)').run(
+        leadId,
+        1,
+        'Body-only note',
+        null,
+      ).lastInsertRowid,
+    );
+
+    const createRes = await t.request(`/api/leads/${leadId}/notes`, {
+      method: 'POST',
+      userId: 1,
+      body: { text: 'Fresh API note' },
+    });
+    assert.equal(createRes.status, 201);
+
+    const saved = t.db.prepare('SELECT body, content FROM notes WHERE id = ?').get(createRes.body.id);
+    assert.equal(saved.body, 'Fresh API note');
+    assert.equal(saved.content, 'Fresh API note');
+
+    const detail = await t.request(`/api/leads/${leadId}`, { userId: 1 });
+    assert.equal(detail.status, 200);
+    assert.deepEqual(
+      detail.body.notes.map((n) => ({ id: n.id, text: n.text })),
+      [
+        { id: fallbackNoteId, text: 'Body-only note' },
+        { id: createRes.body.id, text: 'Fresh API note' },
+      ],
+    );
+  } finally {
+    await t.close();
+  }
+});
+
+test('seed.js populates both body and content for newly seeded notes', () => {
+  const projectRoot = fileURLToPath(new URL('..', import.meta.url));
+  const tempDir = mkdtempSync(join(tmpdir(), 'lead-desk-seed-'));
+  const dbPath = join(tempDir, 'seed-test.db');
+  let db;
+  try {
+    execFileSync(process.execPath, ['server/seed.js'], {
+      cwd: projectRoot,
+      env: { ...process.env, DB_PATH: dbPath },
+      stdio: 'pipe',
+      encoding: 'utf8',
+    });
+
+    db = openDb(dbPath);
+    const counts = db
+      .prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN content IS NULL OR content != body THEN 1 ELSE 0 END) AS bad FROM notes')
+      .get();
+    assert.ok(counts.total > 0);
+    assert.equal(counts.bad, 0);
+  } finally {
+    if (db) db.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });
