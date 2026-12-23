@@ -523,7 +523,10 @@ test('migration 004 backfills NULL notes.content without overwriting existing co
 
     // Apply pending migrations from the real migrations directory.
     const upgradeRan = migrate(db, migrationsDir);
-    assert.deepEqual(upgradeRan, ['004_backfill_notes_content.sql']);
+    assert.deepEqual(upgradeRan, [
+      '004_backfill_notes_content.sql',
+      '005_unique_submission_id.sql',
+    ]);
 
     const legacyRow = db.prepare('SELECT body, content FROM notes WHERE id = ?').get(legacyNoteId);
     assert.equal(legacyRow.body, 'Legacy body text');
@@ -631,5 +634,91 @@ test('seed.js populates both body and content for newly seeded notes', () => {
   } finally {
     if (db) db.close();
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/leads deduplicates sequential requests with the same submission_id', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Maya Rao',
+      email: 'maya@mail.example',
+      message: 'Need a quote',
+      submission_id: '  dup-seq-1  ',
+    };
+
+    const first = await t.request('/api/leads', { method: 'POST', body: payload });
+    const second = await t.request('/api/leads', {
+      method: 'POST',
+      body: { ...payload, submission_id: 'dup-seq-1' },
+    });
+
+    assert.equal(first.status, 201);
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.body, { id: first.body.id, duplicate: true });
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+    assert.equal(t.db.prepare('SELECT submission_id FROM leads WHERE id = ?').get(first.body.id).submission_id, 'dup-seq-1');
+  } finally {
+    await t.close();
+  }
+});
+
+test('POST /api/leads deduplicates concurrent requests with the same submission_id', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Rohan Das',
+      email: 'rohan@mail.example',
+      message: 'Concurrent enquiry',
+      submission_id: 'dup-conc-1',
+    };
+
+    const responses = await Promise.all([
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+    ]);
+
+    const created = responses.filter((r) => r.status === 201);
+    const duplicates = responses.filter((r) => r.status === 200);
+
+    assert.equal(created.length, 1);
+    assert.equal(duplicates.length, 3);
+    for (const dup of duplicates) {
+      assert.deepEqual(dup.body, { id: created[0].body.id, duplicate: true });
+    }
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test('POST /api/leads creates separate leads for distinct submission_ids and blank/missing values', async () => {
+  const t = await startTestServer();
+  try {
+    const base = { name: 'Tester', email: 'tester@mail.example', message: 'Hello' };
+
+    const r1 = await t.request('/api/leads', { method: 'POST', body: { ...base, submission_id: 'sub-a' } });
+    const r2 = await t.request('/api/leads', { method: 'POST', body: { ...base, submission_id: 'sub-b' } });
+    const r3 = await t.request('/api/leads', { method: 'POST', body: { ...base } });
+    const r4 = await t.request('/api/leads', { method: 'POST', body: { ...base, submission_id: null } });
+    const r5 = await t.request('/api/leads', { method: 'POST', body: { ...base, submission_id: '' } });
+    const r6 = await t.request('/api/leads', { method: 'POST', body: { ...base, submission_id: '   ' } });
+
+    for (const r of [r1, r2, r3, r4, r5, r6]) {
+      assert.equal(r.status, 201);
+    }
+
+    assert.equal(new Set([r1, r2, r3, r4, r5, r6].map((r) => r.body.id)).size, 6);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 6);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 6);
+
+    const nullCount = t.db.prepare('SELECT COUNT(*) AS n FROM leads WHERE submission_id IS NULL').get().n;
+    assert.equal(nullCount, 4);
+  } finally {
+    await t.close();
   }
 });
