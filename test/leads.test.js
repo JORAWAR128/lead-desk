@@ -317,3 +317,165 @@ test('GET /api/leads uses a constant number of prepare calls without N+1 queries
     await t.close();
   }
 });
+
+test('GET /api/leads enforces team-level scope for managers, members, and admins', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+    addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 6, role: 'member', team: 'accounts' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+    );
+    const salesOwn = Number(insertLead.run('Sales Own', 's1@mail.example', 'Hi', 'sales', 4).lastInsertRowid);
+    const salesOther = Number(insertLead.run('Sales Other', 's2@mail.example', 'Hi', 'sales', 5).lastInsertRowid);
+    const salesUnassigned = Number(insertLead.run('Sales Unassigned', 's3@mail.example', 'Hi', 'sales', null).lastInsertRowid);
+    const accountsOwn = Number(insertLead.run('Accounts Own', 'a1@mail.example', 'Hi', 'accounts', 6).lastInsertRowid);
+    const accountsUnassigned = Number(insertLead.run('Accounts Unassigned', 'a2@mail.example', 'Hi', 'accounts', null).lastInsertRowid);
+
+    const idsFor = async (userId) => {
+      const res = await t.request('/api/leads', { userId });
+      assert.equal(res.status, 200);
+      return res.body.map((l) => l.id).sort((a, b) => a - b);
+    };
+
+    assert.deepEqual(await idsFor(1), [salesOwn, salesOther, salesUnassigned, accountsOwn, accountsUnassigned]);
+    assert.deepEqual(await idsFor(2), [salesOwn, salesOther, salesUnassigned]);
+    assert.deepEqual(await idsFor(3), [accountsOwn, accountsUnassigned]);
+    assert.deepEqual(await idsFor(4), [salesOwn, salesUnassigned]);
+  } finally {
+    await t.close();
+  }
+});
+
+test('GET /api/leads/:id enforces leadScope and returns 404 out of scope', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+    addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+    );
+    const salesOwn = Number(insertLead.run('Sales Own', 's1@mail.example', 'Hi', 'sales', 4).lastInsertRowid);
+    const salesOther = Number(insertLead.run('Sales Other', 's2@mail.example', 'Hi', 'sales', 5).lastInsertRowid);
+    const salesUnassigned = Number(insertLead.run('Sales Unassigned', 's3@mail.example', 'Hi', 'sales', null).lastInsertRowid);
+    const accountsLead = Number(insertLead.run('Accounts Lead', 'a1@mail.example', 'Hi', 'accounts', null).lastInsertRowid);
+
+    // Admin can access both teams.
+    assert.equal((await t.request(`/api/leads/${salesOther}`, { userId: 1 })).status, 200);
+    assert.equal((await t.request(`/api/leads/${accountsLead}`, { userId: 1 })).status, 200);
+
+    // Sales manager can access sales leads only.
+    assert.equal((await t.request(`/api/leads/${salesOther}`, { userId: 2 })).status, 200);
+    const smAccounts = await t.request(`/api/leads/${accountsLead}`, { userId: 2 });
+    assert.equal(smAccounts.status, 404);
+    assert.deepEqual(smAccounts.body, { error: 'Lead not found' });
+
+    // Accounts manager can access accounts leads only.
+    assert.equal((await t.request(`/api/leads/${accountsLead}`, { userId: 3 })).status, 200);
+    const amSales = await t.request(`/api/leads/${salesOwn}`, { userId: 3 });
+    assert.equal(amSales.status, 404);
+    assert.deepEqual(amSales.body, { error: 'Lead not found' });
+
+    // Sales member can access own or unassigned sales leads only.
+    assert.equal((await t.request(`/api/leads/${salesOwn}`, { userId: 4 })).status, 200);
+    assert.equal((await t.request(`/api/leads/${salesUnassigned}`, { userId: 4 })).status, 200);
+    const memOther = await t.request(`/api/leads/${salesOther}`, { userId: 4 });
+    assert.equal(memOther.status, 404);
+    assert.deepEqual(memOther.body, { error: 'Lead not found' });
+    const memAccounts = await t.request(`/api/leads/${accountsLead}`, { userId: 4 });
+    assert.equal(memAccounts.status, 404);
+    assert.deepEqual(memAccounts.body, { error: 'Lead not found' });
+  } finally {
+    await t.close();
+  }
+});
+
+test('POST /api/leads/:id/notes enforces leadScope and inserts no note when unauthorized', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+    addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+    );
+    const salesOwn = Number(insertLead.run('Sales Own', 's1@mail.example', 'Hi', 'sales', 4).lastInsertRowid);
+    const salesOther = Number(insertLead.run('Sales Other', 's2@mail.example', 'Hi', 'sales', 5).lastInsertRowid);
+    const accountsLead = Number(insertLead.run('Accounts Lead', 'a1@mail.example', 'Hi', 'accounts', null).lastInsertRowid);
+
+    const noteCount = (leadId) =>
+      t.db.prepare('SELECT COUNT(*) AS n FROM notes WHERE lead_id = ?').get(leadId).n;
+
+    // Unauthorized attempts return 404 and insert nothing.
+    let res = await t.request(`/api/leads/${accountsLead}/notes`, {
+      method: 'POST',
+      userId: 2,
+      body: { text: 'Sales manager snooping' },
+    });
+    assert.equal(res.status, 404);
+    assert.deepEqual(res.body, { error: 'Lead not found' });
+    assert.equal(noteCount(accountsLead), 0);
+
+    res = await t.request(`/api/leads/${salesOwn}/notes`, {
+      method: 'POST',
+      userId: 3,
+      body: { text: 'Accounts manager snooping' },
+    });
+    assert.equal(res.status, 404);
+    assert.deepEqual(res.body, { error: 'Lead not found' });
+    assert.equal(noteCount(salesOwn), 0);
+
+    res = await t.request(`/api/leads/${salesOther}/notes`, {
+      method: 'POST',
+      userId: 4,
+      body: { text: 'Member snooping peer lead' },
+    });
+    assert.equal(res.status, 404);
+    assert.deepEqual(res.body, { error: 'Lead not found' });
+    assert.equal(noteCount(salesOther), 0);
+
+    res = await t.request(`/api/leads/${accountsLead}/notes`, {
+      method: 'POST',
+      userId: 4,
+      body: { text: 'Member snooping accounts' },
+    });
+    assert.equal(res.status, 404);
+    assert.deepEqual(res.body, { error: 'Lead not found' });
+    assert.equal(noteCount(accountsLead), 0);
+
+    // Authorized attempts succeed.
+    assert.equal(
+      (await t.request(`/api/leads/${accountsLead}/notes`, { method: 'POST', userId: 1, body: { text: 'Admin note' } })).status,
+      201,
+    );
+    assert.equal(
+      (await t.request(`/api/leads/${salesOther}/notes`, { method: 'POST', userId: 2, body: { text: 'Manager note' } })).status,
+      201,
+    );
+    assert.equal(
+      (await t.request(`/api/leads/${accountsLead}/notes`, { method: 'POST', userId: 3, body: { text: 'Accounts note' } })).status,
+      201,
+    );
+    assert.equal(
+      (await t.request(`/api/leads/${salesOwn}/notes`, { method: 'POST', userId: 4, body: { text: 'Member note' } })).status,
+      201,
+    );
+    assert.equal(noteCount(accountsLead), 2);
+    assert.equal(noteCount(salesOther), 1);
+    assert.equal(noteCount(salesOwn), 1);
+  } finally {
+    await t.close();
+  }
+});
