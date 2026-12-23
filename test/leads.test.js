@@ -194,3 +194,126 @@ test('leadsToday uses IST calendar day boundaries when server runs in UTC', () =
     assert.fail(err.stderr || err.message);
   }
 });
+
+test('GET /api/leads returns full fields, owner_name, notes_count, ordering, and member scope', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'member', team: 'accounts' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, phone, message, source, team, owner_id, submission_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+
+    const l1 = Number(
+      insertLead.run('Lead Old', 'old@mail.example', '9990001111', 'Old msg', 'website', 'sales', 2, 'sub-1', '2026-12-20T10:00:00.000Z').lastInsertRowid,
+    );
+    const l2 = Number(
+      insertLead.run('Lead New', 'new@mail.example', null, 'New msg', 'website', 'sales', null, null, '2026-12-22T10:00:00.000Z').lastInsertRowid,
+    );
+    const l3 = Number(
+      insertLead.run('Lead Mid', 'mid@mail.example', '9990002222', 'Mid msg', 'referral', 'accounts', 3, 'sub-3', '2026-12-21T10:00:00.000Z').lastInsertRowid,
+    );
+
+    insertNote.run(l1, 2, 'Note 1', 'Note 1');
+    insertNote.run(l1, 1, 'Note 2', 'Note 2');
+    insertNote.run(l3, 3, 'Accounts note', 'Accounts note');
+
+    const adminRes = await t.request('/api/leads', { userId: 1 });
+    assert.equal(adminRes.status, 200);
+    assert.deepEqual(adminRes.body, [
+      {
+        id: l2,
+        name: 'Lead New',
+        email: 'new@mail.example',
+        phone: null,
+        message: 'New msg',
+        source: 'website',
+        team: 'sales',
+        owner_id: null,
+        submission_id: null,
+        created_at: '2026-12-22T10:00:00.000Z',
+        owner_name: null,
+        notes_count: 0,
+      },
+      {
+        id: l3,
+        name: 'Lead Mid',
+        email: 'mid@mail.example',
+        phone: '9990002222',
+        message: 'Mid msg',
+        source: 'referral',
+        team: 'accounts',
+        owner_id: 3,
+        submission_id: 'sub-3',
+        created_at: '2026-12-21T10:00:00.000Z',
+        owner_name: 'User 3',
+        notes_count: 1,
+      },
+      {
+        id: l1,
+        name: 'Lead Old',
+        email: 'old@mail.example',
+        phone: '9990001111',
+        message: 'Old msg',
+        source: 'website',
+        team: 'sales',
+        owner_id: 2,
+        submission_id: 'sub-1',
+        created_at: '2026-12-20T10:00:00.000Z',
+        owner_name: 'User 2',
+        notes_count: 2,
+      },
+    ]);
+
+    const memberRes = await t.request('/api/leads', { userId: 2 });
+    assert.equal(memberRes.status, 200);
+    assert.deepEqual(
+      memberRes.body.map((l) => ({ id: l.id, owner_name: l.owner_name, notes_count: l.notes_count })),
+      [
+        { id: l2, owner_name: null, notes_count: 0 },
+        { id: l1, owner_name: 'User 2', notes_count: 2 },
+      ],
+    );
+  } finally {
+    await t.close();
+  }
+});
+
+test('GET /api/leads uses a constant number of prepare calls without N+1 queries', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+    );
+    const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+
+    for (let i = 0; i < 50; i++) {
+      const leadId = insertLead.run(`Lead ${i}`, `lead${i}@mail.example`, 'Hello', 'sales', 1).lastInsertRowid;
+      insertNote.run(leadId, 1, 'Note', 'Note');
+    }
+
+    const originalPrepare = t.db.prepare.bind(t.db);
+    let prepareCalls = 0;
+    t.db.prepare = (sql) => {
+      prepareCalls += 1;
+      return originalPrepare(sql);
+    };
+
+    let res;
+    try {
+      res = await t.request('/api/leads', { userId: 1 });
+    } finally {
+      t.db.prepare = originalPrepare;
+    }
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.length, 50);
+    assert.equal(prepareCalls, 2);
+  } finally {
+    await t.close();
+  }
+});
